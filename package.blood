@@ -1,0 +1,10 @@
+Package {
+    name: "tnttime"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "marrow", caps: [] },
+        Dep { name: "content", caps: [] },
+        Dep { name: "ai", caps: [] },
+    ]
+}

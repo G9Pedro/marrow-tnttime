@@ -1,0 +1,205 @@
+namespace tnttime
+
+// The seconds left above primed TNT, after the behaviour of shateq/tnttime (MIT).
+// Written new in Blood.
+
+/// Most TNT labelled at once.
+pub const MAX_SHOWN: u64 = 1024u64
+/// Entities read around the player.
+priv const FOUND: u64 = 4096u64
+/// Minecraft draws such labels up to 64 blocks from the camera.
+priv const RANGE: f64 = 64.0f64
+/// Minecraft's size of name tag text, in blocks per font pixel.
+priv const SCALE: f32 = 0.025f32
+/// The name tag's place above the TNT's feet (0.98 high, plus 0.5), less half a line.
+pub const ANCHOR: f64 = 1.38f64
+/// One line of name tag text in blocks.
+pub const LINE: f64 = 0.25f64
+
+/// A primed TNT near the player.
+@derive(Copy)
+pub struct Tnt {
+    pub id: ai.EntityId
+    /// Room for the TNT's own name below the time.
+    pub lift: f64
+}
+
+pub struct State {
+    pub tnts: Vec<Tnt>
+    /// Reused buffers: nothing is allocated after the first tick.
+    pub found: Vec<ai.EntityId>
+    pub cmds: Vec<marrow.WorldTextCmd>
+    pub pool: Vec<u8>
+    /// Minecraft's "Chat colors" option.
+    pub colored: bool
+    pub odd: bool
+}
+
+priv fn fresh() -> std.Box<State> {
+    std.Box.new<State>(State {
+        tnts: Vec.with_capacity<Tnt>(MAX_SHOWN),
+        found: Vec.filled<ai.EntityId>(FOUND, ai.ENTITY_NULL),
+        cmds: Vec.with_capacity<marrow.WorldTextCmd>(MAX_SHOWN * 2u64),
+        pool: Vec.with_capacity<u8>(MAX_SHOWN * 12u64),
+        colored: true,
+        odd: false,
+    })
+}
+
+priv fn claim() -> Option<marrow.StateLease<std.Box<State>>> needs { marrow.Core } {
+    marrow.state_claim_client<std.Box<State>>(|| fresh())
+}
+
+/// Upstream's colours by the seconds left, as `0xRRGGBBAA`.
+pub fn color_of(seconds: f64) -> u32 {
+    if seconds > 7.0f64 {
+        0x00AAAAFFu32
+    } else if seconds > 6.0f64 {
+        0x55FFFFFFu32
+    } else if seconds > 4.0f64 {
+        0x00AA00FFu32
+    } else if seconds > 3.0f64 {
+        0x55FF55FFu32
+    } else if seconds > 2.0f64 {
+        0xFFAA00FFu32
+    } else if seconds > 1.0f64 {
+        0xFF5555FFu32
+    } else if seconds > 0.0f64 {
+        0xAA0000FFu32
+    } else {
+        0xFFFFFFFFu32
+    }
+}
+
+/// Appends the two passes of one label, like a name tag: a faint one seen through walls and a
+/// solid one with the dark box. The text is upstream's `0.00`.
+pub fn push_label(mut cmds: Vec<marrow.WorldTextCmd>, mut pool: Vec<u8>, pos: [f64; 3], seconds: f64, colored: bool) {
+    let off: u64 = pool.len()
+    let n: u64 = std.f64.floor(std.f64.max(seconds, 0.0f64) * 100.0f64 + 0.5f64).to_u64()
+    let whole: u64 = n / 100u64
+    let unit: u64 = 1u64
+    while whole / unit >= 10u64 {
+        unit *= 10u64
+    }
+    while unit > 0u64 {
+        pool.push(48u8 + ((whole / unit) % 10u64).to_u8())
+        unit /= 10u64
+    }
+    pool.push(46u8)
+    pool.push(48u8 + ((n / 10u64) % 10u64).to_u8())
+    pool.push(48u8 + (n % 10u64).to_u8())
+    let rgb: u32 = if colored { color_of(seconds) } else { 0xFFFFFFFFu32 }
+    let through: marrow.WorldTextCmd = marrow.WorldTextCmd {
+        pos: pos
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: SCALE
+        rgba: (rgb & 0xFFFFFF00u32) | 0x80u32
+        bg_rgba: 0u32
+        text_off: off.to_u32()
+        text_len: (pool.len() - off).to_u16()
+        block_light: 15u8
+        sky_light: 15u8
+        flags: marrow.WORLD_TEXT_ALIGN_CENTER | marrow.WORLD_TEXT_FLAG_BILLBOARD | marrow.WORLD_TEXT_FLAG_VCENTER | marrow.WORLD_TEXT_FLAG_SEE_THROUGH | marrow.WORLD_TEXT_FLAG_FULLBRIGHT
+        pad: 0u16
+    }
+    let solid: marrow.WorldTextCmd = through
+    solid.rgba = rgb
+    solid.bg_rgba = 0x00000040u32
+    solid.flags = through.flags ^ marrow.WORLD_TEXT_FLAG_SEE_THROUGH
+    cmds.push(through)
+    cmds.push(solid)
+}
+
+/// Finds the primed TNT around the player. With none known, every second tick is enough.
+priv fn search(mut st: State) needs { marrow.WorldRead, marrow.Ui } {
+    let me: ai.EntityId = marrow.WorldRead.local_player_entity()
+    let hidden: bool = if marrow.Ui.hud_bars() is .Some(bars) {
+        (bars.flags & marrow.HUD_BAR_FLAG_HUD_HIDDEN) != 0u32
+    } else {
+        false
+    }
+    // Like every name tag, gone with the HUD (F1).
+    if ai.EntityId.is_null(me) || hidden {
+        st.tnts.clear()
+        return
+    }
+    st.odd = !st.odd
+    if st.tnts.is_empty() && !st.odd {
+        return
+    }
+    st.tnts.clear()
+    let at: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    // A little past the range, which counts from the camera.
+    let reach: f64 = RANGE + 8.0f64
+    let n: u64 = marrow.WorldRead.entity_query_box(
+        marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID),
+        marrow.Vec3d { x: at.x - reach, y: at.y - reach, z: at.z - reach },
+        marrow.Vec3d { x: at.x + reach, y: at.y + reach, z: at.z + reach },
+        mut st.found,
+    ).to_u64()
+    for i in 0u64..n {
+        if st.tnts.len() >= MAX_SHOWN {
+            break
+        }
+        let id: ai.EntityId = st.found[i]
+        if marrow.WorldRead.entity_fuse(id) < 0i32 {
+            continue
+        }
+        let none: [u8; 1] = [0u8]
+        // Upstream draws over the name of a named TNT; here the time sits a line higher.
+        let lift: f64 = if marrow.WorldRead.entity_custom_name(id, mut none) >= 0i64 { LINE } else { 0.0f64 }
+        st.tnts.push(Tnt { id, lift })
+    }
+    if !st.tnts.is_empty() {
+        let text: [u8; 64] = [0u8; 64]
+        st.colored = if marrow.Ui.client_option("chatColors", .None, mut text) is .Some(o) { o.position != 0.0f64 } else { true }
+    }
+}
+
+/// The labels of this frame, where the TNT is drawn now.
+priv fn draw(mut st: State) needs { marrow.WorldRead, marrow.Gpu } {
+    if st.tnts.is_empty() {
+        return
+    }
+    st.cmds.clear()
+    st.pool.clear()
+    let camera: marrow.CameraPose = marrow.Gpu.camera_pose()
+    for i in 0u64..st.tnts.len() {
+        let tnt: Tnt = st.tnts[i]
+        let fuse: i32 = marrow.WorldRead.entity_fuse(tnt.id)
+        if fuse < 0i32 {
+            continue
+        }
+        let .Some(at) = marrow.WorldRead.entity_placement(tnt.id, camera.partial_tick) else { continue }
+        let dx: f64 = at.pos[0u64] - camera.x
+        let dy: f64 = at.pos[1u64] - camera.y
+        let dz: f64 = at.pos[2u64] - camera.z
+        if dx * dx + dy * dy + dz * dz > RANGE * RANGE {
+            continue
+        }
+        // Upstream's time is the fuse between ticks, one tick ahead.
+        let seconds: f64 = (fuse.to_f64() - camera.partial_tick.to_f64() + 1.0f64) / 20.0f64
+        push_label(mut st.cmds, mut st.pool, [at.pos[0u64], at.pos[1u64] + ANCHOR + tnt.lift, at.pos[2u64]], seconds, st.colored)
+    }
+    if !st.cmds.is_empty() {
+        let _: u32 = marrow.Gpu.world_text_draw(st.cmds.view_of(), st.pool.view_of())
+    }
+}
+
+pub fn on_client_tick() needs { marrow.Core, marrow.WorldRead, marrow.Ui } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    search(mut sl[0u64])
+}
+
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    draw(mut sl[0u64])
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_client<std.Box<State>>()
+}

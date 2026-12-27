@@ -1,0 +1,191 @@
+namespace tnttime
+
+// SimHost tests for TNT Time.
+
+priv struct Sim {
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>
+}
+
+priv fn new_sim() -> Sim {
+    let sim: Sim = Sim { s: marrow.sim_new() }
+    let me: ai.EntityId = marrow.sim_add_player(sim.s, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_local_player_entity(sim.s, me)
+    camera(sim, 0.0f32)
+    sim
+}
+
+priv fn close(move sim: Sim) {
+    provide { marrow.SimHost(sim.s) } { on_shutdown() }
+    let Sim { s } = move sim
+    marrow.sim_close(move s)
+}
+
+priv fn camera(sim: Sim, partial: f32) {
+    let pose: marrow.CameraPose = marrow.camera_pose_empty()
+    pose.x = 0.5f64
+    pose.y = 65.6f64
+    pose.z = 0.5f64
+    pose.partial_tick = partial
+    marrow.sim_set_camera_pose(sim.s, pose)
+}
+
+priv fn entity(sim: Sim, kind: str, x: f64) -> ai.EntityId {
+    marrow.sim_add_entity(sim.s, kind, 0i32, marrow.Vec3d { x, y: 64.0f64, z: 3.5f64 }, 0.49f32, 0.98f32, 1.0f32)
+}
+
+priv fn tnt(sim: Sim, x: f64, fuse: i32) -> ai.EntityId {
+    let e: ai.EntityId = entity(sim, "minecraft:tnt", x)
+    marrow.sim_set_entity_fuse(sim.s, e, fuse)
+    e
+}
+
+priv fn tick(sim: Sim) {
+    provide { marrow.SimHost(sim.s) } { on_client_tick() }
+}
+
+/// One frame: what is drawn.
+priv fn frame(sim: Sim) -> Vec<marrow.SimWorldTextDraw> {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim.s, |mut st: marrow.SimState| {
+        st.world_text_draws.clear()
+    })
+    provide { marrow.SimHost(sim.s) } { on_world_render_instanced() }
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.SimWorldTextDraw>>(sim.s, |mut st: marrow.SimState| -> Vec<marrow.SimWorldTextDraw> {
+        let out: Vec<marrow.SimWorldTextDraw> = Vec.new<marrow.SimWorldTextDraw>()
+        for i in 0u64..st.world_text_draws.len() {
+            out.push(marrow.SimWorldTextDraw {
+                cmd: st.world_text_draws[i].cmd,
+                text: st.world_text_draws[i].text.clone(),
+            })
+        }
+        out
+    })
+}
+
+test "primed TNT shows its seconds like a name tag above it" {
+    let sim: Sim = new_sim()
+    defer close(move sim)
+    let _: ai.EntityId = tnt(sim, 0.5f64, 80i32)
+    tick(sim)
+    let got: Vec<marrow.SimWorldTextDraw> = frame(sim)
+    assert got.len() == 2u64
+    assert got[0u64].text == "4.05"
+    assert got[1u64].text == "4.05"
+    assert got[0u64].cmd.rgba == 0x00AA0080u32
+    assert got[0u64].cmd.bg_rgba == 0u32
+    assert (got[0u64].cmd.flags & marrow.WORLD_TEXT_FLAG_SEE_THROUGH) != 0u16
+    assert got[1u64].cmd.rgba == 0x00AA00FFu32
+    assert got[1u64].cmd.bg_rgba == 0x40u32
+    assert (got[1u64].cmd.flags & marrow.WORLD_TEXT_FLAG_SEE_THROUGH) == 0u16
+    assert got[1u64].cmd.pos[1u64] == 64.0f64 + ANCHOR
+}
+
+test "the time runs between ticks and ends in the same frame as the TNT" {
+    let sim: Sim = new_sim()
+    defer close(move sim)
+    let e: ai.EntityId = tnt(sim, 0.5f64, 80i32)
+    tick(sim)
+    camera(sim, 0.75f32)
+    let got: Vec<marrow.SimWorldTextDraw> = frame(sim)
+    assert got[0u64].text == "4.01"
+    marrow.sim_set_entity_fuse(sim.s, e, 7i32)
+    camera(sim, 0.0f32)
+    let late: Vec<marrow.SimWorldTextDraw> = frame(sim)
+    assert late[0u64].text == "0.40"
+    provide { marrow.SimHost(sim.s) } {
+        let _: bool = marrow.WorldWrite.entity_despawn(e)
+    }
+    assert frame(sim).is_empty()
+}
+
+test "the colours change at upstream's limits" {
+    assert color_of(7.01f64) == 0x00AAAAFFu32
+    assert color_of(7.0f64) == 0x55FFFFFFu32
+    assert color_of(6.0f64) == 0x00AA00FFu32
+    assert color_of(4.0f64) == 0x55FF55FFu32
+    assert color_of(3.0f64) == 0xFFAA00FFu32
+    assert color_of(2.0f64) == 0xFF5555FFu32
+    assert color_of(1.0f64) == 0xAA0000FFu32
+    assert color_of(0.0f64) == 0xFFFFFFFFu32
+}
+
+test "with chat colors switched off the time is white" {
+    let sim: Sim = new_sim()
+    defer close(move sim)
+    marrow.sim_set_client_option(sim.s, "chatColors", marrow.CLIENT_OPTION_TOGGLE, 2u32, 0.0f64, "Colors: OFF")
+    let _: ai.EntityId = tnt(sim, 0.5f64, 80i32)
+    tick(sim)
+    let got: Vec<marrow.SimWorldTextDraw> = frame(sim)
+    assert got[1u64].cmd.rgba == 0xFFFFFFFFu32
+}
+
+test "only primed TNT is labelled, each with its own time" {
+    let sim: Sim = new_sim()
+    defer close(move sim)
+    let _: ai.EntityId = entity(sim, "minecraft:tnt_minecart", 1.5f64)
+    let _: ai.EntityId = entity(sim, "minecraft:creeper", 2.5f64)
+    tick(sim)
+    assert frame(sim).is_empty()
+    let _: ai.EntityId = tnt(sim, 0.5f64, 80i32)
+    let _: ai.EntityId = tnt(sim, 3.5f64, 10i32)
+    tick(sim)
+    tick(sim)
+    let got: Vec<marrow.SimWorldTextDraw> = frame(sim)
+    assert got.len() == 4u64
+    assert got[0u64].text == "4.05"
+    assert got[2u64].text == "0.55"
+}
+
+test "TNT further than 64 blocks from the camera has no label" {
+    let sim: Sim = new_sim()
+    defer close(move sim)
+    let _: ai.EntityId = tnt(sim, 63.0f64, 80i32)
+    let _: ai.EntityId = tnt(sim, 66.0f64, 80i32)
+    tick(sim)
+    assert frame(sim).len() == 2u64
+}
+
+test "a named TNT keeps its name readable below the time" {
+    let sim: Sim = new_sim()
+    defer close(move sim)
+    let e: ai.EntityId = tnt(sim, 0.5f64, 80i32)
+    marrow.sim_set_entity_custom_name(sim.s, e, .Some("Boom"))
+    tick(sim)
+    let got: Vec<marrow.SimWorldTextDraw> = frame(sim)
+    assert got[1u64].cmd.pos[1u64] == 64.0f64 + ANCHOR + LINE
+}
+
+test "no labels while the HUD is hidden and none after leaving the world" {
+    let sim: Sim = new_sim()
+    defer close(move sim)
+    let _: ai.EntityId = tnt(sim, 0.5f64, 80i32)
+    let bars: marrow.HudBarsInfo = marrow.HudBarsInfo {
+        flags: marrow.HUD_BAR_FLAG_HUD_HIDDEN, gui_ticks: 0i32, gui_width: 320i32, gui_height: 240i32, gui_scale: 1u32,
+        hotbar_left: 0i32, hotbar_top: 0i32, health_left: 0i32, health_top: 0i32, health_row_height: 0i32,
+        regen_heart_index: -1i32, health: 20i32, display_health: 20i32, absorption: 0i32, health_max: 20.0f32,
+        armor_left: 0i32, armor_top: 0i32, armor_value: 0i32, food_right: 0i32, food_top: 0i32, air_top: 0i32,
+        vehicle_max_hearts: 0i32, attack_strength_scale: 1.0f32, main_arm: 1u8, attack_indicator: 0u8, camera_entity_id: 0u64,
+    }
+    marrow.sim_set_hud_bars(sim.s, .Some(bars))
+    tick(sim)
+    assert frame(sim).is_empty()
+    marrow.sim_set_hud_bars(sim.s, .None)
+    tick(sim)
+    tick(sim)
+    assert frame(sim).len() == 2u64
+    marrow.sim_set_local_player_entity(sim.s, ai.ENTITY_NULL)
+    tick(sim)
+    assert frame(sim).is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn build(mut cmds: Vec<marrow.WorldTextCmd>, mut pool: Vec<u8>) {
+    push_label(mut cmds, mut pool, [0.0f64, 0.0f64, 0.0f64], 1638.35f64, true)
+}
+
+test "writing a label allocates nothing" {
+    let cmds: Vec<marrow.WorldTextCmd> = Vec.with_capacity<marrow.WorldTextCmd>(2u64)
+    let pool: Vec<u8> = Vec.with_capacity<u8>(12u64)
+    build(mut cmds, mut pool)
+    assert cmds.len() == 2u64
+    assert pool.len() == 7u64
+}
